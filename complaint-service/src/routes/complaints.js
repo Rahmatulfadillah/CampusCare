@@ -265,6 +265,42 @@ publicRouter.post('/', async (req, res) => {
 const internalRouter = express.Router();
 internalRouter.use(requireInternalKey);
 
+// Registered before '/:id' so Express matches status-requests lookup properly.
+internalRouter.get('/status-requests/:requestId', async (req, res) => {
+  const { requestId } = req.params;
+  if (!UUID_REGEX.test(requestId)) {
+    return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'requestId tidak valid.' });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT r.request_id, r.complaint_id, r.previous_status, r.new_status, r.resulting_version, r.created_at,
+              c.student_id
+       FROM status_change_requests r
+       LEFT JOIN complaints c ON c.id = r.complaint_id
+       WHERE r.request_id = $1`,
+      [requestId]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      return res.status(404).json({ found: false, requestId });
+    }
+    return res.status(200).json({
+      found: true,
+      requestId: row.request_id,
+      complaintId: row.complaint_id,
+      studentId: row.student_id,
+      previousStatus: row.previous_status,
+      newStatus: row.new_status,
+      resultingVersion: row.resulting_version,
+      createdAt: row.created_at,
+    });
+  } catch (err) {
+    logger.error({ correlationId: req.correlationId, action: 'internal.status_requests.get', status: 500, error: err });
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Gagal mengecek status requestId.' });
+  }
+});
+
 internalRouter.get('/:id', async (req, res) => {
   const { id } = req.params;
   if (!UUID_REGEX.test(id)) {
@@ -297,9 +333,48 @@ internalRouter.patch('/:id/status', async (req, res) => {
     });
   }
 
+  const rawRequestId = req.body?.requestId || req.headers['x-request-id'] || req.headers['idempotency-key'] || null;
+  const requestId = rawRequestId ? String(rawRequestId).trim() : null;
+  if (requestId && !UUID_REGEX.test(requestId)) {
+    return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'requestId harus berupa UUID valid.' });
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    // Idempotency check: if this requestId already committed, return the original result
+    if (requestId) {
+      const existingReq = await client.query(
+        'SELECT * FROM status_change_requests WHERE request_id = $1',
+        [requestId]
+      );
+      if (existingReq.rows.length > 0) {
+        const rec = existingReq.rows[0];
+        if (rec.complaint_id !== id) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({
+            error: 'REQUEST_ID_CONFLICT',
+            message: 'requestId sudah digunakan untuk pengaduan lain.',
+          });
+        }
+        const compRes = await client.query('SELECT * FROM complaints WHERE id = $1', [id]);
+        await client.query('COMMIT');
+        logger.info({
+          correlationId: req.correlationId,
+          action: 'internal.complaints.status.idempotent_replay',
+          status: 200,
+          meta: { complaintId: id, requestId, from: rec.previous_status, to: rec.new_status },
+        });
+        return res.status(200).json({
+          data: mapComplaint(compRes.rows[0]),
+          previousStatus: rec.previous_status,
+          newStatus: rec.new_status,
+          resultingVersion: rec.resulting_version,
+          idempotentReplay: true,
+        });
+      }
+    }
 
     const currentResult = await client.query('SELECT * FROM complaints WHERE id = $1 FOR UPDATE', [id]);
     const current = currentResult.rows[0];
@@ -323,7 +398,7 @@ internalRouter.patch('/:id/status', async (req, res) => {
         action: 'internal.complaints.status.conflict',
         status: 409,
         error: reason,
-        meta: { complaintId: id, from: current.status, to: nextStatus },
+        meta: { complaintId: id, requestId, from: current.status, to: nextStatus },
       });
 
       return res.status(409).json({
@@ -341,21 +416,32 @@ internalRouter.patch('/:id/status', async (req, res) => {
        RETURNING *`,
       [id, nextStatus]
     );
+    const updated = updatedResult.rows[0];
+
+    if (requestId) {
+      await client.query(
+        `INSERT INTO status_change_requests
+          (request_id, complaint_id, previous_status, new_status, resulting_version)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [requestId, id, current.status, nextStatus, updated.version]
+      );
+    }
 
     await client.query('COMMIT');
 
-    const updated = updatedResult.rows[0];
     logger.info({
       correlationId: req.correlationId,
       action: 'internal.complaints.status.updated',
       status: 200,
-      meta: { complaintId: id, from: current.status, to: nextStatus, version: updated.version },
+      meta: { complaintId: id, requestId, from: current.status, to: nextStatus, version: updated.version },
     });
 
     return res.status(200).json({
       data: mapComplaint(updated),
       previousStatus: current.status,
       newStatus: nextStatus,
+      resultingVersion: updated.version,
+      idempotentReplay: false,
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -370,14 +456,17 @@ internalRouter.patch('/:id/status', async (req, res) => {
 // after the status was already updated in Complaint Service.
 internalRouter.post('/:id/status/revert', async (req, res) => {
   const { id } = req.params;
-  const { previousStatus, currentStatus, expectedVersion } = req.body || {};
+  const { previousStatus, currentStatus, expectedVersion, requestId } = req.body || {};
 
   if (!UUID_REGEX.test(id) || !VALID_STATUSES.includes(previousStatus) || !VALID_STATUSES.includes(currentStatus)) {
     return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Payload revert tidak valid.' });
   }
 
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
+    await client.query('BEGIN');
+
+    const result = await client.query(
       `UPDATE complaints
        SET status = $2, version = version + 1, updated_at = NOW()
        WHERE id = $1 AND status = $3 AND version = $4
@@ -386,11 +475,12 @@ internalRouter.post('/:id/status/revert', async (req, res) => {
     );
 
     if (result.rows.length === 0) {
+      await client.query('ROLLBACK');
       logger.warn({
         correlationId: req.correlationId,
         action: 'internal.complaints.revert.skipped',
         status: 409,
-        meta: { complaintId: id, previousStatus, currentStatus, expectedVersion },
+        meta: { complaintId: id, requestId, previousStatus, currentStatus, expectedVersion },
       });
       return res.status(409).json({
         error: 'REVERT_CONFLICT',
@@ -398,17 +488,26 @@ internalRouter.post('/:id/status/revert', async (req, res) => {
       });
     }
 
+    if (requestId && UUID_REGEX.test(String(requestId))) {
+      await client.query('DELETE FROM status_change_requests WHERE request_id = $1', [String(requestId)]);
+    }
+
+    await client.query('COMMIT');
+
     logger.warn({
       correlationId: req.correlationId,
       action: 'internal.complaints.reverted',
       status: 200,
-      meta: { complaintId: id, from: currentStatus, to: previousStatus },
+      meta: { complaintId: id, requestId, from: currentStatus, to: previousStatus },
     });
 
     return res.status(200).json({ data: mapComplaint(result.rows[0]) });
   } catch (err) {
+    await client.query('ROLLBACK');
     logger.error({ correlationId: req.correlationId, action: 'internal.complaints.revert', status: 500, error: err });
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Gagal melakukan revert status.' });
+  } finally {
+    client.release();
   }
 });
 

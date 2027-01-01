@@ -48,7 +48,38 @@ def process_event(body, headers):
     processed_col = db["processed_events"]
     histories_col = db["complaint_histories"]
 
-    # Idempotency guard #1: check/insert processed_events
+    # Step 1: Save history FIRST (idempotent via unique partial index on
+    # (complaintId, eventType='COMPLAINT_CREATED')).
+    # If the process crashes after saving history and before marking processed_events,
+    # redelivery hits DuplicateKeyError here, preserves history, and proceeds to Step 2.
+    title = data.get("title", "")
+    doc = {
+        "complaintId": complaint_id,
+        "studentId": data.get("studentId"),
+        "eventType": "COMPLAINT_CREATED",
+        "previousStatus": None,
+        "newStatus": "diajukan",
+        "note": f"Pengaduan berhasil diajukan: {title}." if title else "Pengaduan berhasil diajukan.",
+        "actorId": data.get("studentId") or "system",
+        "actorName": data.get("studentName") or "Mahasiswa",
+        "actorRole": "mahasiswa",
+        "eventId": event_id,
+        "correlationId": correlation_id,
+        "createdAt": _parse_iso(data.get("createdAt") or payload.get("occurredAt")),
+    }
+    history_created = False
+    try:
+        histories_col.insert_one(doc)
+        history_created = True
+    except DuplicateKeyError:
+        logger.info(
+            "consumer.history.duplicate",
+            correlation_id=correlation_id,
+            status="exists",
+            meta={"eventId": event_id, "complaintId": complaint_id},
+        )
+
+    # Step 2: Mark event in processed_events ONLY AFTER history is safely persisted.
     try:
         processed_col.insert_one(
             {
@@ -67,43 +98,20 @@ def process_event(body, headers):
         )
         return
 
-    # Idempotency guard #2: unique partial index on (complaintId, eventType='COMPLAINT_CREATED')
-    title = data.get("title", "")
-    doc = {
-        "complaintId": complaint_id,
-        "studentId": data.get("studentId"),
-        "eventType": "COMPLAINT_CREATED",
-        "previousStatus": None,
-        "newStatus": "diajukan",
-        "note": f"Pengaduan berhasil diajukan: {title}." if title else "Pengaduan berhasil diajukan.",
-        "actorId": data.get("studentId") or "system",
-        "actorName": data.get("studentName") or "Mahasiswa",
-        "actorRole": "mahasiswa",
-        "eventId": event_id,
-        "correlationId": correlation_id,
-        "createdAt": _parse_iso(data.get("createdAt") or payload.get("occurredAt")),
-    }
-    try:
-        histories_col.insert_one(doc)
-    except DuplicateKeyError:
+    if history_created:
         logger.info(
-            "consumer.history.duplicate",
+            "consumer.event.processed",
             correlation_id=correlation_id,
-            status="skipped",
-            meta={"eventId": event_id, "complaintId": complaint_id},
+            status="ok",
+            meta={"eventId": event_id, "eventType": event_type, "complaintId": complaint_id},
         )
-        return
-    except PyMongoError:
-        # Remove marker so retry can re-attempt writing the history document
-        processed_col.delete_one({"eventId": event_id})
-        raise
-
-    logger.info(
-        "consumer.event.processed",
-        correlation_id=correlation_id,
-        status="ok",
-        meta={"eventId": event_id, "eventType": event_type, "complaintId": complaint_id},
-    )
+    else:
+        logger.info(
+            "consumer.event.reconciled",
+            correlation_id=correlation_id,
+            status="ok",
+            meta={"eventId": event_id, "eventType": event_type, "complaintId": complaint_id},
+        )
 
 
 def on_message(ch, method, properties, body):

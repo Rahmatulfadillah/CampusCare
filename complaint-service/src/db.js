@@ -95,6 +95,19 @@ async function initDb() {
     WHERE status = 'PENDING';
   `);
 
+  // Tracks idempotent status-change requests so retries/reconciliation never double-apply
+  // or misreport a previously committed transition as 409 Conflict.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS status_change_requests (
+      request_id UUID PRIMARY KEY,
+      complaint_id UUID NOT NULL,
+      previous_status VARCHAR(20) NOT NULL,
+      new_status VARCHAR(20) NOT NULL,
+      resulting_version INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
   for (const c of SEED_COMPLAINTS) {
     await pool.query(
       `INSERT INTO complaints

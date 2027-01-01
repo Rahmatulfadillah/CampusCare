@@ -39,6 +39,12 @@ function buildForwardHeaders(req, includeAuth = false) {
   if (includeAuth && req.headers.authorization) {
     headers.authorization = req.headers.authorization;
   }
+  if (req.headers['x-request-id']) {
+    headers['x-request-id'] = String(req.headers['x-request-id']);
+  }
+  if (req.headers['idempotency-key']) {
+    headers['idempotency-key'] = String(req.headers['idempotency-key']);
+  }
   if (req.user) {
     headers['x-user-id'] = req.user.id;
     headers['x-user-name'] = req.user.name;
@@ -48,7 +54,11 @@ function buildForwardHeaders(req, includeAuth = false) {
   return headers;
 }
 
-async function proxy(req, res, { targetName, breaker, url, method = req.method, body = req.body, includeAuth = false }) {
+async function proxy(
+  req,
+  res,
+  { targetName, breaker, url, method = req.method, body = req.body, includeAuth = false, timeoutMs = config.REQUEST_TIMEOUT_MS }
+) {
   try {
     const result = await callService({
       targetName,
@@ -57,7 +67,7 @@ async function proxy(req, res, { targetName, breaker, url, method = req.method, 
       method,
       headers: buildForwardHeaders(req, includeAuth),
       body,
-      timeoutMs: config.REQUEST_TIMEOUT_MS,
+      timeoutMs,
       maxRetries: config.RETRY_MAX_ATTEMPTS,
       correlationId: req.correlationId,
     });
@@ -211,6 +221,7 @@ app.get('/api/complaints/:id/history', authenticate, requireRole('mahasiswa', 'p
     breaker: breakers.resolution,
     url: `${config.RESOLUTION_SERVICE_URL}/complaints/${encodeURIComponent(req.params.id)}/history`,
     method: 'GET',
+    timeoutMs: config.RESOLUTION_REQUEST_TIMEOUT_MS,
   });
 });
 
@@ -221,6 +232,7 @@ app.post('/api/complaints/:id/responses', authenticate, requireRole('petugas'), 
     url: `${config.RESOLUTION_SERVICE_URL}/complaints/${encodeURIComponent(req.params.id)}/responses`,
     method: 'POST',
     body: req.body,
+    timeoutMs: config.RESOLUTION_REQUEST_TIMEOUT_MS,
   });
 });
 
@@ -233,6 +245,7 @@ app.patch('/api/complaints/:id/status', authenticate, requireRole('petugas'), (r
     url: `${config.RESOLUTION_SERVICE_URL}/complaints/${encodeURIComponent(req.params.id)}/status`,
     method: 'PATCH',
     body: req.body,
+    timeoutMs: config.RESOLUTION_REQUEST_TIMEOUT_MS,
   });
 });
 

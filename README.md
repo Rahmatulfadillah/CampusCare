@@ -68,9 +68,9 @@ CampusCare/
 - **Database per Service:** `auth-db` (PostgreSQL), `complaint-db` (PostgreSQL), dan `resolution-db` (MongoDB) terpisah sepenuhnya tanpa akses lintas database.
 - **Identitas dari JWT:** Gateway memverifikasi JWT, menghapus header `x-user-*` dari klien (anti-spoofing), lalu menyuntikkan identitas resmi ke service internal. Nama petugas pada riwayat selalu berasal dari JWT.
 - **Konsistensi Data:**
-  - *Async (Outbox Pattern):* Saat mahasiswa membuat pengaduan, baris `complaints` dan `outbox_events` disimpan dalam **satu transaksi PostgreSQL**. Relay mengirim event `complaint.created` ke RabbitMQ dengan *publisher confirms* dan pesan *persistent*. Consumer Python memakai *manual ack* dan *idempotency* (`processed_events` + *unique partial index*).
-  - *Sync (Compensating Revert):* Saat petugas mengubah status, Resolution Service memanggil Complaint Service terlebih dulu (validasi urutan status `diajukan → diproses → selesai`, tolak lompat/mundur dengan `HTTP 409`). Jika penulisan riwayat ke MongoDB gagal setelah status berubah, Resolution Service memanggil `POST /internal/complaints/:id/status/revert`.
-- **Resilience:** Timeout (`3s`), retry dengan *exponential backoff* **hanya** untuk metode idempotent (`GET`/`HEAD`), dan Circuit Breaker (*threshold* 3 kegagalan beruntun, *cooldown* `15s`) pada API Gateway dan panggilan Resolution → Complaint.
+  - *Async (Outbox Pattern + Consumer Safe Order):* Saat mahasiswa membuat pengaduan, baris `complaints` dan `outbox_events` disimpan dalam **satu transaksi PostgreSQL**. Relay mengirim event `complaint.created` ke RabbitMQ dengan *publisher confirms* dan pesan *persistent*. Consumer Python memakai *manual ack*, **menyimpan riwayat ke `complaint_histories` terlebih dulu** (idempotent lewat *unique partial index*), baru menandai `eventId` di `processed_events` agar redelivery setelah crash tidak pernah kehilangan riwayat.
+  - *Sync (Idempotent `requestId` + Pending Reconciliation):* Saat petugas mengubah status, Resolution Service mencatat intent `PENDING` di `pending_status_changes` (dengan `requestId` UUID) **sebelum** memanggil Complaint Service. Complaint Service menyimpan `requestId` di `status_change_requests` dalam transaksi yang sama sehingga replay tidak menghasilkan `409` palsu. Jika respons timeout atau terjadi crash di tengah proses, background reconciler mengecek `GET /internal/complaints/status-requests/:requestId` tiap `5s` untuk melengkapi riwayat yang hilang atau menandai `NOT_APPLIED`. Jika penulisan riwayat gagal saat itu juga, dilakukan *compensating revert* (`POST /internal/complaints/:id/status/revert`).
+- **Resilience:** Timeout (`3s` untuk Auth/Complaint, `12s` untuk route Resolution di API Gateway agar lebih panjang dari total timeout+retry internal Resolution `3×3s + 0.6s = 9.6s`), retry dengan *exponential backoff* **hanya** untuk metode idempotent (`GET`/`HEAD`), dan Circuit Breaker (*threshold* 3 kegagalan beruntun, *cooldown* `15s`). Gunicorn pada `resolution-service` dijalankan dengan `--workers 1 --threads 8` agar state circuit breaker dan reconciler konsisten.
 - **Structured Logging (JSON):** Setiap service mencetak log JSON satu baris (`timestamp`, `level`, `service`, `correlationId`, `action`, `status`, `error`) dengan redaksi otomatis untuk field sensitif (`password`, `token`, `authorization`, `secret`, `x-internal-key`).
 
 ---
@@ -82,7 +82,7 @@ CampusCare/
 - Port lokal `5173`, `8080`, dan `15672` belum dipakai aplikasi lain.
 
 ### 1. Siapkan Environment Variable
-Salin `.env.example` menjadi `.env` (file `.env` demo lokal sudah disediakan jika Anda langsung ingin menjalankan):
+**Wajib** menyalin `.env.example` menjadi `.env` sebelum menjalankan aplikasi (file `.env` tidak ikut disimpan di repository Git):
 - **Linux / macOS / Git Bash:**
   ```bash
   cp .env.example .env
@@ -146,9 +146,9 @@ docker compose up -d --build
 
 | Role | Nama | Email | Password | NIM / NIP |
 |---|---|---|---|---|
-| Mahasiswa | Budi Santoso | `budi@campus.ac.id` | `` | `2201001` |
-| Mahasiswa | Ani Wijaya | `ani@campus.ac.id` | `` | `2201002` |
-| Petugas | Siti Rahma | `petugas@campus.ac.id` | `` | `198501012010012001` |
+| Mahasiswa | Budi Santoso | `budi@campus.ac.id` | `mahasiswa123` | `2201001` |
+| Mahasiswa | Ani Wijaya | `ani@campus.ac.id` | `mahasiswa123` | `2201002` |
+| Petugas | Siti Rahma | `petugas@campus.ac.id` | `petugas123` | `198501012010012001` |
 
 **Data seed awal (milik Budi, sesuai wireframe):**
 1. `AC ruang kelas rusak` — `Fasilitas` — `Diproses`
@@ -176,7 +176,8 @@ Ringkasan dashboard awal: **Total: 3**, **Diproses: 2**, **Selesai: 1**.
 
 **Endpoint Internal (hanya dalam Docker network, wajib header `x-internal-key`):**
 - `GET /internal/complaints/:id`
-- `PATCH /internal/complaints/:id/status`
+- `GET /internal/complaints/status-requests/:requestId` (cek apakah `requestId` sudah *commit* untuk rekonsiliasi)
+- `PATCH /internal/complaints/:id/status` (menerima `requestId` idempotent)
 - `POST /internal/complaints/:id/status/revert`
 
 ---
@@ -213,14 +214,14 @@ Ringkasan dashboard awal: **Total: 3**, **Diproses: 2**, **Selesai: 1**.
 
 ### 1. Tes End-to-End & Negatif (`tests/e2e_test.py`)
 
-Dijalankan melewati API Gateway (`http://api-gateway:8080/api`) dan host port (`http://localhost:8080/api/health` → `200 OK`, `http://localhost:5173/` → `200 OK`, proxy `http://localhost:5173/api/health` → `200 OK`):
+Dijalankan melewati API Gateway (`http://localhost:8080/api`):
 
-- `GET /api/health` → **200** (`status: ok`, semua circuit `CLOSED`)
+- `GET /api/health` → **200** (`status: ok`)
 - Tanpa token / token invalid / header spoofed `x-user-role: petugas` → **401**
 - Ani membuka detail & riwayat pengaduan Budi → **403**
 - Mahasiswa mencoba ubah status / memberi tanggapan → **403**
 - Petugas mencoba membuat pengaduan baru → **403**
-- Mahasiswa membuat pengaduan (`corrId: e2e-happy-1798772345`) → **201**, status `diajukan`
+- Mahasiswa membuat pengaduan (`corrId: e2e-happy-1798811908`) → **201**, status `diajukan`, `complaintId=8da4961d-c252-4d51-a134-89d4429e702a`
 - Consumer RabbitMQ otomatis membuat riwayat awal `COMPLAINT_CREATED` dengan `correlationId` yang sama
 - Lompat status `diajukan → selesai` → **409** (`INVALID_STATUS_TRANSITION`)
 - Petugas memberi tanggapan dengan payload spoofing `actorName: "SPOOFED_NAME"` → **201**, tercatat sebagai **`Siti Rahma`** (dari JWT)
@@ -228,53 +229,63 @@ Dijalankan melewati API Gateway (`http://api-gateway:8080/api`) dan host port (`
 - Transisi `diproses → selesai` → **200**, lalu mundur `selesai → diproses` → **409**
 - Urutan timeline riwayat akhir: `['COMPLAINT_CREATED', 'RESPONSE_ADDED', 'STATUS_CHANGED', 'STATUS_CHANGED']`
 
-### 2. Simulasi Kegagalan 1 — `resolution-service` & `resolution-consumer` Dimatikan
+### 2. Uji Crash Recovery Consumer & Rekonsiliasi `requestId`
 
-- `docker compose stop resolution-service resolution-consumer`
-- `POST /api/complaints` (`correlationId: fail-sim-res-001`) → **HTTP 201** (`2191d36e-e8b8-47d2-b122-f910992f49d4`, tersimpan di PostgreSQL + `outbox_events`)
-- `GET /api/complaints/:id/history` → **HTTP 503**
-- `docker compose start resolution-service resolution-consumer`
-- Event otomatis dikonsumsi tanpa hilang: `eventType=COMPLAINT_CREATED status=diajukan correlationId=fail-sim-res-001`
+- **Consumer crash recovery (`consumer.py`):** Event dikirim pertama kali (`historyCount=1`, `processedCount=1`), lalu marker `processed_events` dihapus (simulasi crash di antara simpan riwayat dan penandaan event). Saat event dikirim ulang: `consumer.history.duplicate` → `consumer.event.reconciled` dengan hasil tetap **`historyCount=1, processedCount=1`**.
+- **Idempotent `requestId` replay:** `PATCH /api/complaints/:id/status` pertama dengan `requestId=ff4041dd-df82-4ab6-b830-0d30cdf02fa2` → **200** (`idempotentReplay=False`). Replay persis sama dengan `requestId` tersebut → **200** (`idempotentReplay=True`), `STATUS_CHANGED_count=1`.
+- **Background reconciler:** `requestId=eb2e5e74-d845-4de1-b5f9-2dd8c3646079` sudah *commit* di Complaint Service (`diproses → selesai`), sementara di MongoDB hanya tersimpan `pending_status_changes` (`state=PENDING`). Reconciler otomatis memulihkan riwayat yang hilang dan mengubah status pending menjadi **`COMPLETED` (`reconciled=True`)**.
 
-### 3. Simulasi Kegagalan 2 — `complaint-service` Dimatikan (Circuit Breaker)
+### 3. Simulasi Kegagalan (`tests/failure_test.py`)
 
-- `docker compose stop complaint-service`
-- Percobaan 1 `PATCH /status`: **HTTP 503** dalam **2645ms**
-- Percobaan 2 `PATCH /status`: **HTTP 503** dalam **2315ms**
-- Percobaan 3 `PATCH /status`: **HTTP 503** dalam **2322ms** → Circuit breaker berubah ke **`OPEN`** (`failures: 3`)
-- Percobaan 4 `PATCH /status`: **HTTP 503** dalam **14ms** (fail-fast dari circuit breaker!)
+**Simulasi 1 — `resolution-service` & `resolution-consumer` Dimatikan:**
+- `POST /api/complaints` (`correlationId: fail-sim-res-1798811961`) → **HTTP 201** (`7dc7be3c-52b1-4544-8d94-9fc44b925bd5`)
+- `GET /api/complaints/:id/history` → **HTTP 503** (`Layanan resolution-service sedang tidak tersedia. Silakan coba beberapa saat lagi.`)
+- Setelah dinyalakan kembali: event otomatis diproses (`eventType=COMPLAINT_CREATED status=diajukan corrId=fail-sim-res-1798811961`)
+
+**Simulasi 2 — `complaint-service` Dimatikan (Timeout, Circuit Breaker, & Reconciler):**
+- Percobaan 1 `PATCH /status`: **HTTP 503** dalam **2651ms** (`Permintaan ditandai pending untuk rekonsiliasi otomatis.`)
+- Percobaan 2 `PATCH /status`: **HTTP 503** dalam **2325ms**
+- Percobaan 3 `PATCH /status`: **HTTP 503** dalam **2320ms** → Circuit breaker berubah ke **`OPEN`** (`failures: 3`)
+- Percobaan 4 `PATCH /status`: **HTTP 503** dalam **16ms** (fail-fast dari circuit breaker, satu worker Gunicorn `--workers 1 --threads 8`!)
 - *Graceful degradation:* `GET /api/auth/me` tetap **200** dan riwayat lokal MongoDB `GET /api/complaints/:id/history` tetap **200** saat `complaint-service` mati
-- Setelah `docker compose start complaint-service`, `GET /api/health` kembali **200**
+- Setelah `complaint-service` hidup kembali, reconciler otomatis memeriksa ke-4 record `PENDING` tersebut, memastikan tidak pernah ter-*commit* (`404`), lalu menandainya `reconciler.status.not_applied`, dan `/api/health` kembali **200**
 
 ---
 
 ## Potongan Log Terstruktur Asli
 
-**Complaint Service (Outbox published):**
+**Consumer Crash Recovery (`resolution-consumer`):**
 ```json
-{"timestamp":"2027-01-01T02:59:23.105Z","level":"info","service":"complaint-service","correlationId":"fail-sim-res-001","action":"complaints.create","status":201,"error":null,"meta":{"complaintId":"2191d36e-e8b8-47d2-b122-f910992f49d4","eventId":"b23e521b-9ed6-4d3b-83aa-c75ae5c17a6d","category":"Administrasi","studentId":"11111111-1111-4111-8111-111111111111"}}
-{"timestamp":"2027-01-01T02:59:23.132Z","level":"info","service":"complaint-service","correlationId":"fail-sim-res-001","action":"outbox.published","status":"ok","error":null,"meta":{"eventId":"b23e521b-9ed6-4d3b-83aa-c75ae5c17a6d","eventType":"complaint.created","complaintId":"2191d36e-e8b8-47d2-b122-f910992f49d4"}}
+{"timestamp": "2027-01-01T13:59:04.399052Z", "level": "info", "service": "resolution-consumer", "correlationId": "test-consumer-crash-001", "action": "consumer.event.processed", "status": "ok", "error": null, "meta": {"eventId": "aca0e577-5222-4605-8599-282c46a17e42", "eventType": "complaint.created", "complaintId": "601cface-a428-4273-9ba0-2e2e5da56ae3"}}
+{"timestamp": "2027-01-01T13:59:04.487327Z", "level": "info", "service": "resolution-consumer", "correlationId": "test-consumer-crash-001", "action": "consumer.history.duplicate", "status": "exists", "error": null, "meta": {"eventId": "aca0e577-5222-4605-8599-282c46a17e42", "complaintId": "601cface-a428-4273-9ba0-2e2e5da56ae3"}}
+{"timestamp": "2027-01-01T13:59:04.490871Z", "level": "info", "service": "resolution-consumer", "correlationId": "test-consumer-crash-001", "action": "consumer.event.reconciled", "status": "ok", "error": null, "meta": {"eventId": "aca0e577-5222-4605-8599-282c46a17e42", "eventType": "complaint.created", "complaintId": "601cface-a428-4273-9ba0-2e2e5da56ae3"}}
+```
+
+**Complaint Service (Outbox published saat Resolution mati):**
+```json
+{"timestamp":"2027-01-01T13:59:21.368Z","level":"info","service":"complaint-service","correlationId":"fail-sim-res-1798811961","action":"complaints.create","status":201,"error":null,"meta":{"complaintId":"7dc7be3c-52b1-4544-8d94-9fc44b925bd5","eventId":"5d35cd91-590a-4218-a232-effbc4c1bd4f","category":"Administrasi","studentId":"11111111-1111-4111-8111-111111111111"}}
+{"timestamp":"2027-01-01T13:59:21.416Z","level":"info","service":"complaint-service","correlationId":"fail-sim-res-1798811961","action":"outbox.published","status":"ok","error":null,"meta":{"eventId":"5d35cd91-590a-4218-a232-effbc4c1bd4f","eventType":"complaint.created","complaintId":"7dc7be3c-52b1-4544-8d94-9fc44b925bd5"}}
 ```
 
 **Resolution Consumer (Event diproses setelah hidup kembali):**
 ```json
-{"timestamp": "2027-01-01T02:59:36.439467Z", "level": "info", "service": "resolution-consumer", "correlationId": null, "action": "consumer.started", "status": "ok", "error": null, "meta": {"queue": "resolution.complaint.created", "exchange": "campuscare.events"}}
-{"timestamp": "2027-01-01T02:59:36.444781Z", "level": "info", "service": "resolution-consumer", "correlationId": "fail-sim-res-001", "action": "consumer.event.processed", "status": "ok", "error": null, "meta": {"eventId": "b23e521b-9ed6-4d3b-83aa-c75ae5c17a6d", "eventType": "complaint.created", "complaintId": "2191d36e-e8b8-47d2-b122-f910992f49d4"}}
+{"timestamp": "2027-01-01T13:59:33.065555Z", "level": "info", "service": "resolution-consumer", "correlationId": "fail-sim-res-1798811961", "action": "consumer.event.processed", "status": "ok", "error": null, "meta": {"eventId": "5d35cd91-590a-4218-a232-effbc4c1bd4f", "eventType": "complaint.created", "complaintId": "7dc7be3c-52b1-4544-8d94-9fc44b925bd5"}}
 ```
 
-**Resolution Service (Circuit Breaker OPEN → fail-fast):**
+**Resolution Service (Rekonsiliasi & Circuit Breaker OPEN → fail-fast):**
 ```json
-{"timestamp": "2027-01-01T02:59:45.191693Z", "level": "warn", "service": "resolution-service", "correlationId": "fail-sim-comp-3", "action": "circuit_breaker.open", "status": "OPEN", "error": "HTTPConnectionPool(host='complaint-service', port=3002): Max retries exceeded...", "meta": {"target": "complaint-service", "failures": 3}}
-{"timestamp": "2027-01-01T02:59:45.208263Z", "level": "warn", "service": "resolution-service", "correlationId": "fail-sim-comp-4", "action": "downstream.circuit_open", "status": 503, "error": null, "meta": {"target": "complaint-service", "method": "PATCH", "url": "http://complaint-service:3002/internal/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status"}}
-{"timestamp": "2027-01-01T02:59:45.209052Z", "level": "info", "service": "resolution-service", "correlationId": "fail-sim-comp-4", "action": "PATCH /complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status", "status": 503, "error": null, "durationMs": 0}
+{"timestamp": "2027-01-01T13:59:08.632519Z", "level": "info", "service": "resolution-service", "correlationId": "test-reconcile-002", "action": "reconciler.status.completed", "status": 200, "error": null, "meta": {"requestId": "eb2e5e74-d845-4de1-b5f9-2dd8c3646079", "complaintId": "cbb38088-9f92-4c86-96e9-edf4025735af", "historyCreated": true}}
+{"timestamp": "2027-01-01T13:59:42.483878Z", "level": "warn", "service": "resolution-service", "correlationId": "fail-sim-comp-3", "action": "circuit_breaker.open", "status": "OPEN", "error": "HTTPConnectionPool(host='complaint-service', port=3002): Max retries exceeded with url: /internal/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status (Caused by NameResolutionError(\"HTTPConnection(host='complaint-service', port=3002): Failed to resolve 'complaint-service' ([Errno -2] Name or service not known)\"))", "meta": {"target": "complaint-service", "failures": 3}}
+{"timestamp": "2027-01-01T13:59:42.503253Z", "level": "warn", "service": "resolution-service", "correlationId": "fail-sim-comp-4", "action": "downstream.circuit_open", "status": 503, "error": null, "meta": {"target": "complaint-service", "method": "PATCH", "url": "http://complaint-service:3002/internal/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status"}}
+{"timestamp": "2027-01-01T13:59:49.323058Z", "level": "info", "service": "resolution-service", "correlationId": "fail-sim-comp-1", "action": "reconciler.status.not_applied", "status": 404, "error": null, "meta": {"requestId": "69437d6f-1859-49ee-a15d-ef9100176317", "complaintId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"}}
 ```
 
-**API Gateway (Fail-fast 8ms & graceful degradation):**
+**API Gateway (Fail-fast 12ms & graceful degradation):**
 ```json
-{"timestamp":"2027-01-01T02:59:45.195Z","level":"info","service":"api-gateway","correlationId":"fail-sim-comp-3","action":"PATCH /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status","status":503,"error":null,"durationMs":2318,"meta":{"userId":"33333333-3333-4333-8333-333333333333","role":"petugas"}}
-{"timestamp":"2027-01-01T02:59:45.211Z","level":"info","service":"api-gateway","correlationId":"fail-sim-comp-4","action":"PATCH /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status","status":503,"error":null,"durationMs":8,"meta":{"userId":"33333333-3333-4333-8333-333333333333","role":"petugas"}}
-{"timestamp":"2027-01-01T02:59:45.272Z","level":"info","service":"api-gateway","correlationId":"d46fa618-e212-472c-9569-34d656a2fa62","action":"GET /api/auth/me","status":200,"error":null,"durationMs":42,"meta":{"userId":"11111111-1111-4111-8111-111111111111","role":"mahasiswa"}}
-{"timestamp":"2027-01-01T02:59:45.310Z","level":"info","service":"api-gateway","correlationId":"90f4a8d8-dd48-457e-9882-6f0964fbc787","action":"GET /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/history","status":200,"error":null,"durationMs":9,"meta":{"userId":"11111111-1111-4111-8111-111111111111","role":"mahasiswa"}}
+{"timestamp":"2027-01-01T13:59:42.490Z","level":"info","service":"api-gateway","correlationId":"fail-sim-comp-3","action":"PATCH /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status","status":503,"error":null,"durationMs":2313,"meta":{"userId":"33333333-3333-4333-8333-333333333333","role":"petugas"}}
+{"timestamp":"2027-01-01T13:59:42.507Z","level":"info","service":"api-gateway","correlationId":"fail-sim-comp-4","action":"PATCH /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/status","status":503,"error":null,"durationMs":12,"meta":{"userId":"33333333-3333-4333-8333-333333333333","role":"petugas"}}
+{"timestamp":"2027-01-01T13:59:42.576Z","level":"info","service":"api-gateway","correlationId":"d9f9458c-3441-4031-9722-6208c690d37e","action":"GET /api/auth/me","status":200,"error":null,"durationMs":64,"meta":{"userId":"11111111-1111-4111-8111-111111111111","role":"mahasiswa"}}
+{"timestamp":"2027-01-01T13:59:42.596Z","level":"info","service":"api-gateway","correlationId":"6bcc26f1-ca2b-45d7-968b-228822332db6","action":"GET /api/complaints/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/history","status":200,"error":null,"durationMs":10,"meta":{"userId":"11111111-1111-4111-8111-111111111111","role":"mahasiswa"}}
 ```
 
 **Auth Service (tanpa password atau token di log):**

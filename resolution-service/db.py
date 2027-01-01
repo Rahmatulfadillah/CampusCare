@@ -150,9 +150,19 @@ def init_db(seed=False):
         partialFilterExpression={"eventType": "COMPLAINT_CREATED"},
         name="uniq_complaint_initial_event",
     )
+    histories.create_index(
+        [("requestId", ASCENDING)],
+        unique=True,
+        partialFilterExpression={"requestId": {"$type": "string"}},
+        name="uniq_status_request_id",
+    )
 
     processed = db["processed_events"]
     processed.create_index([("eventId", ASCENDING)], unique=True, name="uniq_processed_event_id")
+
+    pending = db["pending_status_changes"]
+    pending.create_index([("requestId", ASCENDING)], unique=True, name="uniq_pending_request_id")
+    pending.create_index([("state", ASCENDING), ("updatedAt", ASCENDING)], name="idx_pending_state_updated")
 
     if seed:
         inserted_count = 0
