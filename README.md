@@ -146,9 +146,9 @@ docker compose up -d --build
 
 | Role | Nama | Email | Password | NIM / NIP |
 |---|---|---|---|---|
-| Mahasiswa | Budi Santoso | `budi@campus.ac.id` | `mahasiswa123` | `2201001` |
-| Mahasiswa | Ani Wijaya | `ani@campus.ac.id` | `mahasiswa123` | `2201002` |
-| Petugas | Siti Rahma | `petugas@campus.ac.id` | `petugas123` | `198501012010012001` |
+| Mahasiswa | Budi Santoso | `budi@campus.ac.id` | `` | `2201001` |
+| Mahasiswa | Ani Wijaya | `ani@campus.ac.id` | `` | `2201002` |
+| Petugas | Siti Rahma | `petugas@campus.ac.id` | `` | `198501012010012001` |
 
 **Data seed awal (milik Budi, sesuai wireframe):**
 1. `AC ruang kelas rusak` — `Fasilitas` — `Diproses`
