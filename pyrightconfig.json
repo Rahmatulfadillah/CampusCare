@@ -1,0 +1,15 @@
+{
+  "include": [
+    "resolution-service",
+    "tests"
+  ],
+  "exclude": [
+    "resolution-service/.venv",
+    "_legacy"
+  ],
+  "venvPath": "resolution-service",
+  "venv": ".venv",
+  "extraPaths": [
+    "resolution-service"
+  ]
+}

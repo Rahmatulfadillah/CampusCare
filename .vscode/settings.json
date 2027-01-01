@@ -1,0 +1,7 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/resolution-service/.venv/Scripts/python.exe",
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/resolution-service"
+  ],
+  "python.analysis.typeCheckingMode": "basic"
+}
